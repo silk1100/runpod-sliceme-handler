@@ -3,3 +3,6 @@ test-s3-boto.py
 RunPodUser_accessKeys.csv
 models/
 .vscode/
+*.png
+*.json
+**/*.pyc

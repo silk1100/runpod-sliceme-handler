@@ -7,10 +7,9 @@ import torch
 from pathlib import Path
 from PIL import Image
 import io
-from sahi import AutoDetectionModel
-from sahi.predict import get_sliced_prediction
 
-MODEL_LOCAL_PATH = Path("models/best.pt")
+# Override MODEL_LOCAL_PATH to test other weights locally.
+MODEL_LOCAL_PATH = Path(os.environ.get("MODEL_LOCAL_PATH", "models/best.pt"))
 
 
 def download_model_from_s3():
@@ -89,9 +88,26 @@ if torch.cuda.is_available():
 else:
     print("✓ Model loaded on CPU")
 
+# Inference must use the resolution the model was trained at (stored in the checkpoint).
+MODEL_IMGSZ = model.overrides.get("imgsz", 1280)
+print(f"Classes: {model.names}")
+print(f"Inference size: {MODEL_IMGSZ}")
+
 print("=" * 60)
 print("Initialization complete! Ready to process requests.")
 print("=" * 60)
+
+
+def to_rgb(image):
+    """Return a 3-channel RGB image, placing transparent areas on white."""
+    if image.mode == "RGB":
+        return image
+    if image.mode in ("RGBA", "LA", "PA") or "transparency" in image.info:
+        rgba = image.convert("RGBA")
+        background = Image.new("RGB", rgba.size, (255, 255, 255))
+        background.paste(rgba, mask=rgba.getchannel("A"))
+        return background
+    return image.convert("RGB")
 
 
 def handler(event):
@@ -102,58 +118,46 @@ def handler(event):
     {
         "input": {
             "image": "base64_encoded_image",
-            "confidence": 0.25,
-            "tile_size": 1024,        # optional, default 1024
-            "tile_overlap": 0.2        # optional, default 0.2
+            "confidence": 0.25         # optional, default 0.25
         }
     }
+
+    The model is trained on whole emails, so inference is a single pass over
+    the full image (no tiling). Boxes are [x1, y1, x2, y2] in pixels of the
+    submitted image.
     """
     try:
         job_input = event["input"]
         image_b64 = job_input["image"]
         confidence = job_input.get("confidence", 0.25)
-        tile_size = job_input.get("tile_size", 1024)
-        tile_overlap = job_input.get("tile_overlap", 0.2)
 
-        print(f"Processing image (confidence={confidence}, tile={tile_size}, overlap={tile_overlap})")
+        print(f"Processing image (confidence={confidence}, imgsz={MODEL_IMGSZ})")
 
         # Decode image
         image_bytes = base64.b64decode(image_b64)
-        image = Image.open(io.BytesIO(image_bytes))
+        image = to_rgb(Image.open(io.BytesIO(image_bytes)))
 
         device = 'cuda' if torch.cuda.is_available() else 'cpu'
 
-        # Wrap YOLO model for SAHI
-        sahi_model = AutoDetectionModel.from_pretrained(
-            model_type='yolov8',
-            model_path=str(MODEL_LOCAL_PATH),
-            confidence_threshold=confidence,
+        # Single full-image pass with the model loaded at startup
+        result = model.predict(
+            image,
+            imgsz=MODEL_IMGSZ,
+            conf=confidence,
             device=device,
-        )
-
-        # SAHI sliced inference (mirrors training tiling)
-        result = get_sliced_prediction(
-            image=image,
-            detection_model=sahi_model,
-            slice_height=tile_size,
-            slice_width=tile_size,
-            overlap_height_ratio=tile_overlap,
-            overlap_width_ratio=tile_overlap,
-            postprocess_type='NMS',
-            postprocess_match_metric='IOS',
-        )
+            verbose=False,
+        )[0]
 
         # Parse detections
         detections = []
-        for pred in result.object_prediction_list:
-            bbox = pred.bbox.to_voc_bbox()  # [x1, y1, x2, y2]
-            detection = {
-                "class_id": int(pred.category.id),
-                "class_name": pred.category.name,
-                "confidence": float(pred.score.value),
-                "bbox": [float(x) for x in bbox],
-            }
-            detections.append(detection)
+        for box in result.boxes:
+            class_id = int(box.cls)
+            detections.append({
+                "class_id": class_id,
+                "class_name": model.names[class_id],
+                "confidence": float(box.conf),
+                "bbox": [float(v) for v in box.xyxy[0].tolist()],
+            })
 
         print(f"✓ Inference complete: found {len(detections)} detections")
 

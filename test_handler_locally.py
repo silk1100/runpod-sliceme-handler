@@ -1,187 +1,62 @@
 #!/usr/bin/env python3
-"""
-Local Handler Testing Script
+"""Run the real handler.py on one image, without RunPod.
 
-Tests the SAHI-based handler.py logic locally before deploying to RunPod.
-Usage:
-    python test_handler_locally.py /path/to/test_image.jpg [confidence]
+Usage (from this folder):
+    python test_handler_locally.py IMAGE [--weights best.pt] [--conf 0.25] [--out boxes.png]
 """
 
-import sys
+import argparse
 import base64
-import json
-from pathlib import Path
-from PIL import Image
 import io
-import torch
+import json
+import os
+import sys
+from collections import Counter
+from pathlib import Path
 
-
-def test_handler_with_image(image_path, confidence=0.25):
-    """Simulate the SAHI-based handler logic directly."""
-    print("=" * 60)
-    print("Local Handler Test (SAHI sliding-window)")
-    print("=" * 60)
-    print(f"Image: {image_path}")
-    print(f"Confidence: {confidence}")
-    print()
-
-    model_path = Path("models/best.pt")
-    if not model_path.exists():
-        print(f"❌ Model not found: {model_path}")
-        return None
-
-    # Step 1: Encode image (simulating client payload)
-    print("Step 1: Encoding image to base64...")
-    with open(image_path, "rb") as f:
-        image_bytes = f.read()
-    image_b64 = base64.b64encode(image_bytes).decode('utf-8')
-    print(f"✓ Encoded: {len(image_b64)} chars")
-    print()
-
-    # Step 2: Decode and prepare
-    print("Step 2: Decoding to PIL Image...")
-    image = Image.open(io.BytesIO(base64.b64decode(image_b64)))
-    print(f"✓ {image.size[0]}x{image.size[1]}, mode={image.mode}")
-    print()
-
-    # Step 3: Run SAHI sliced inference
-    print("Step 3: Running SAHI sliced inference...")
-    device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    print(f"   Device: {device}")
-
-    from sahi import AutoDetectionModel
-    from sahi.predict import get_sliced_prediction
-
-    sahi_model = AutoDetectionModel.from_pretrained(
-        model_type='yolov8',
-        model_path=str(model_path),
-        confidence_threshold=confidence,
-        device=device,
-    )
-
-    result = get_sliced_prediction(
-        image=image,
-        detection_model=sahi_model,
-        slice_height=1024,
-        slice_width=1024,
-        overlap_height_ratio=0.2,
-        overlap_width_ratio=0.2,
-        postprocess_type='NMS',
-        postprocess_match_metric='IOS',
-    )
-
-    # Step 4: Parse detections
-    detections = []
-    for pred in result.object_prediction_list:
-        bbox = pred.bbox.to_voc_bbox()  # [x1, y1, x2, y2]
-        detections.append({
-            "class_id": pred.category.id,
-            "class_name": pred.category.name,
-            "confidence": pred.score.value,
-            "bbox": bbox,
-        })
-
-    print(f"✓ Found {len(detections)} detections")
-    print()
-
-    # Step 5: Display results
-    print("=" * 60)
-    print("Results (matches RunPod response format)")
-    print("=" * 60)
-
-    output = {
-        "success": True,
-        "detections": detections,
-        "count": len(detections),
-        "device": device,
-    }
-    print(json.dumps(output, indent=2))
-    print()
-
-    if detections:
-        from collections import Counter
-        cls_counts = Counter(d['class_name'] for d in detections)
-        print(f"✅ SUCCESS — {len(detections)} detections")
-        print(f"   Per class: {dict(cls_counts)}")
-        top = detections[0]
-        print(f"   Top: {top['class_name']} @ {top['confidence']:.1%}")
-    else:
-        print("⚠️  No detections (try lowering confidence threshold)")
-
-    return output
-
-
-def test_actual_handler():
-    """Import and call the runpods_handler.py directly."""
-    print("\n" + "=" * 60)
-    print("Testing Actual runpods_handler.py")
-    print("=" * 60)
-
-    try:
-        import runpods_handler as handler
-
-        with open(sys.argv[1], "rb") as f:
-            image_bytes = f.read()
-        image_b64 = base64.b64encode(image_bytes).decode('utf-8')
-        confidence = float(sys.argv[2]) if len(sys.argv) > 2 else 0.25
-
-        event = {
-            "input": {
-                "image": image_b64,
-                "confidence": confidence,
-                "tile_size": 1024,
-                "tile_overlap": 0.2,
-            }
-        }
-
-        print("Calling runpods_handler.handler(event)...")
-        result = handler.handler(event)
-
-        print("\n" + "=" * 60)
-        print("Handler Response")
-        print("=" * 60)
-        print(json.dumps(result, indent=2))
-
-        if result.get("success"):
-            print(f"\n✅ Handler test passed — {result.get('count')} detections")
-        else:
-            print(f"\n❌ Handler error: {result.get('error')}")
-
-        return result
-
-    except ImportError as e:
-        print(f"⚠️  Could not import runpods_handler.py: {e}")
-        return None
-    except Exception as e:
-        print(f"❌ Error: {e}")
-        import traceback
-        traceback.print_exc()
-        return None
+from PIL import Image, ImageDraw
 
 
 def main():
-    if len(sys.argv) < 2:
-        print("Usage: python test_handler_locally.py <image_path> [confidence]")
-        print("  image_path   Path to an email screenshot (PNG/JPG)")
-        print("  confidence   Confidence threshold (default 0.25)")
-        sys.exit(1)
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("image", type=Path)
+    ap.add_argument("--weights", type=Path, default=Path("models/best.pt"))
+    ap.add_argument("--conf", type=float, default=0.25)
+    ap.add_argument("--out", type=Path, help="save the image with boxes drawn on it")
+    args = ap.parse_args()
 
-    image_path = sys.argv[1]
-    confidence = float(sys.argv[2]) if len(sys.argv) > 2 else 0.25
+    for path in (args.image, args.weights):
+        if not path.exists():
+            sys.exit(f"Not found: {path}")
 
-    if not Path(image_path).exists():
-        print(f"❌ Image not found: {image_path}")
-        sys.exit(1)
+    # handler.py loads the model on import, so choose the weights first.
+    os.environ["MODEL_LOCAL_PATH"] = str(args.weights)
+    import handler
 
-    if not Path("models/best.pt").exists():
-        print("⚠️  models/best.pt not found — run with test_actual_handler() only if deployed")
+    image_bytes = args.image.read_bytes()
+    response = handler.handler({
+        "input": {
+            "image": base64.b64encode(image_bytes).decode("utf-8"),
+            "confidence": args.conf,
+        }
+    })
+    print(json.dumps(response, indent=2))
+    if not response["success"]:
+        sys.exit(f"Handler error: {response['error']}")
 
-    print(f"Image:      {image_path}")
-    print(f"Confidence: {confidence}")
-    print()
+    print(f"{response['count']} detections: "
+          f"{dict(Counter(d['class_name'] for d in response['detections']))}")
 
-    test_handler_with_image(image_path, confidence)
-    test_actual_handler()
+    if args.out:
+        image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        draw = ImageDraw.Draw(image)
+        for d in response["detections"]:
+            draw.rectangle(d["bbox"], outline="red", width=3)
+            draw.text((d["bbox"][0] + 5, d["bbox"][1] + 5),
+                      f"{d['class_name']} {d['confidence']:.2f}", fill="red")
+        image.save(args.out)
+        print(f"Saved {args.out}")
 
 
 if __name__ == "__main__":
